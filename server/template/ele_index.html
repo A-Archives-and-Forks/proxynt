@@ -4,6 +4,7 @@
 <div id="app">
     <div style="margin: 10px auto; width: 90%; text-align: right; color: #909399; font-size: 12px;">
         服务端版本: {[ serverVersion ]}
+        <el-button type="text" size="mini" style="margin-left: 12px;" onclick="window.ProxyntAdminCrypto && window.ProxyntAdminCrypto.logout()">退出登录</el-button>
     </div>
     <el-table
             :data="tableData"

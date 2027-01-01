@@ -1,17 +1,10 @@
-import copy
-import time
-from typing import List
-
 from constant.system_constant import SystemConstant
-from context.context_utils import ContextUtils
+from server.admin_http_handler import admin_session_store, login_challenge_store
 
 
 class CheckCookieTask:
+    """Periodic cleanup task for unified AdminSessionStore and one-time login challenges."""
+
     async def run(self):
-        cookie_dict = ContextUtils.get_cookie_to_time()
-        copy_cookie_dict = copy.deepcopy(ContextUtils.get_cookie_to_time())
-        now = time.time()
-        for c, t in copy_cookie_dict.items():
-            if (now - t) > SystemConstant.COOKIE_EXPIRE_SECONDS:
-                if c in cookie_dict:
-                    cookie_dict.pop(c)
+        admin_session_store.cleanup(SystemConstant.COOKIE_EXPIRE_SECONDS)
+        login_challenge_store.cleanup()

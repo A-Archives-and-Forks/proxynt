@@ -228,7 +228,7 @@ class UdpForwardClient:
         is_compress = handler.compress_support
         protocol_version = handler.protocol_version
         self.tornado_loop.add_callback(
-            partial(handler.write_message, NatSerialization.dumps(send_message, ContextUtils.get_password(), is_compress, protocol_version)), True)
+            partial(handler.write_message, NatSerialization.pack_plaintext(send_message, is_compress, protocol_version)), True)
 
     async def register_udp_server(self, port: int, name: str, ip_port: str, websocket_handler, speed_limit_size: float):
         """Register a UDP server"""

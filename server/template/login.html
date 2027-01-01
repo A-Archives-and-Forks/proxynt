@@ -100,26 +100,50 @@
                     password: '',
                     captcha: ''
                 },
-                captchaUrl: ''
+                captchaUrl: '',
+                challengeId: '',
+                challenge: ''
             }
         },
         mounted() {
+            if (window.ProxyntAdminCrypto) {
+                window.ProxyntAdminCrypto.clearStoredSessionKey()
+            }
             this.refreshCaptcha()
         },
         methods: {
             refreshCaptcha() {
                 this.form.captcha = ''
                 this.captchaUrl = window.location.pathname + '?captcha=1&t=' + Date.now()
+                axios.get(window.location.pathname + '?challenge=1&t=' + Date.now(), { _skipAdminEncrypt: true }).then(res => {
+                    if (res.data && res.data.challenge_id && res.data.challenge) {
+                        this.challengeId = res.data.challenge_id
+                        this.challenge = res.data.challenge
+                    }
+                }).catch(() => {})
             },
             handleLogin() {
+                if (!this.challengeId || !this.challenge) {
+                    this.refreshCaptcha()
+                    return alert('登录挑战未就绪，请重试')
+                }
                 const url = window.location.href
+                const crypto = window.ProxyntAdminCrypto
+                const proof = crypto.computeLoginProof(this.form.password, this.challenge, this.form.captcha)
+                const sessionKeyHex = crypto.deriveAdminSessionKeyHex(this.form.password, this.challenge)
+                const payload = {
+                    challenge_id: this.challengeId,
+                    captcha: this.form.captcha,
+                    proof: proof
+                }
 
-                axios.post(url, this.form).then(res=> {
+                axios.post(url, payload, { _skipAdminEncrypt: true }).then(res => {
                     if (res.data.code !== 200) {
-                        // 验证码只能用一次, 失败后换新的
+                        // 验证码与挑战只能用一次, 失败后换新的
                         this.refreshCaptcha()
                         return alert(res.data.msg)
                     }
+                    crypto.setStoredSessionKey(sessionKeyHex)
                     location.reload();
                 }).catch(err => {
                     console.log(err)

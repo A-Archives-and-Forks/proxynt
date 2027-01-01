@@ -7,6 +7,15 @@ from typing import List, Set, Tuple
 
 from tornado.web import RequestHandler
 
+from common.admin_security import (
+    AdminLoginChallengeStore,
+    AdminSecurityError,
+    AdminSessionStore,
+    derive_admin_session_key,
+    unwrap_request_envelope,
+    verify_login_proof,
+    wrap_response_envelope,
+)
 from common.captcha import CaptchaStore, LoginLimiter
 from common.logger_factory import LoggerFactory
 from constant.system_constant import SystemConstant
@@ -24,12 +33,54 @@ NOT_LOGIN = 401
 
 captcha_store = CaptchaStore()
 login_limiter = LoginLimiter()
+login_challenge_store = AdminLoginChallengeStore()
+admin_session_store = AdminSessionStore()
 
 
 def is_login(handler: RequestHandler) -> bool:
-    cookie_dict = ContextUtils.get_cookie_to_time()
     result = handler.get_cookie(COOKIE_KEY)
-    return result in cookie_dict and time.time() - cookie_dict[result] < SystemConstant.COOKIE_EXPIRE_SECONDS
+    return admin_session_store.get(result, SystemConstant.COOKIE_EXPIRE_SECONDS) is not None
+
+
+class SecureAdminApiHandler(RequestHandler):
+    """Base handler enforcing unified AdminSessionStore, encryption, rid correlation, and anti-replay."""
+
+    def prepare(self):
+        self._admin_session = None
+        self._decrypted_body = None
+        self._req_id = None
+        token = self.get_cookie(COOKIE_KEY)
+        session = admin_session_store.get(token, SystemConstant.COOKIE_EXPIRE_SECONDS)
+        if session is None:
+            return
+        try:
+            self._decrypted_body, self._req_id = unwrap_request_envelope(
+                session,
+                self.request.method,
+                self.request.uri,
+                self.request.body,
+                self.request.headers,
+            )
+            self._admin_session = session
+        except AdminSecurityError:
+            self.set_status(403)
+            super().write({
+                'code': 403,
+                'data': '',
+                'msg': '安全校验失败或请求重放'
+            })
+            self.finish()
+
+    def get_json_body(self):
+        if self._admin_session is not None:
+            return self._decrypted_body if self._decrypted_body is not None else {}
+        return json.loads(self.request.body)
+
+    def write(self, chunk):
+        if self._admin_session is not None and self._req_id is not None and isinstance(chunk, dict):
+            self.set_header('X-Admin-Enc', '1')
+            chunk = wrap_response_envelope(self._admin_session, self.request.uri, chunk, self._req_id)
+        super().write(chunk)
 
 
 def get_client_ip(handler: RequestHandler) -> str:
@@ -45,6 +96,14 @@ class AdminHtmlHandler(RequestHandler):
         self.admin_base_path = admin_base_path
 
     async def get(self, version=None):
+        if self.get_argument('challenge', ''):
+            challenge_id, challenge = login_challenge_store.create()
+            self.set_header('Cache-Control', 'no-store')
+            self.write({
+                'challenge_id': challenge_id,
+                'challenge': challenge
+            })
+            return
         if self.get_argument('captcha', ''):
             captcha_store.discard(self.get_cookie(CAPTCHA_COOKIE_KEY))  # 删掉该用户上一张验证码
             captcha_id, svg = captcha_store.create()
@@ -64,6 +123,16 @@ class AdminHtmlHandler(RequestHandler):
 
     async def post(self, version=None):
         try:
+            if self.get_argument('logout', '') == '1':
+                token = self.get_cookie(COOKIE_KEY)
+                admin_session_store.remove(token)
+                self.clear_cookie(COOKIE_KEY)
+                self.write({
+                    'code': 200,
+                    'data': '',
+                    'msg': '已退出登录'
+                })
+                return
             ip = get_client_ip(self)
             locked_seconds = login_limiter.locked_seconds(ip)
             if locked_seconds:
@@ -74,11 +143,27 @@ class AdminHtmlHandler(RequestHandler):
                 })
                 return
             body_data = json.loads(self.request.body)
-            password = body_data.get('password', '')
+            if 'password' in body_data:
+                self.write({
+                    'code': 400,
+                    'data': '',
+                    'msg': '禁止明文密码登录，请刷新页面重试'
+                })
+                return
+            challenge_id = body_data.get('challenge_id', '')
+            proof = body_data.get('proof', '')
             captcha = body_data.get('captcha', '')
-            # 不管对错, 验证码只能用一次
+            # 不管对错, 挑战与验证码都只能用一次
+            challenge = login_challenge_store.consume(challenge_id)
             captcha_ok = captcha_store.verify(self.get_cookie(CAPTCHA_COOKIE_KEY), captcha)
             self.clear_cookie(CAPTCHA_COOKIE_KEY)
+            if not challenge:
+                self.write({
+                    'code': 400,
+                    'data': '',
+                    'msg': '登录挑战已失效或已使用，请刷新重试'
+                })
+                return
             if not captcha_ok:
                 self.write({
                     'code': 400,
@@ -87,12 +172,11 @@ class AdminHtmlHandler(RequestHandler):
                 })
                 return
             admin_config = ContextUtils.get_admin_config()
-            if admin_config and admin_config['admin_password'] == password:
+            if admin_config and verify_login_proof(admin_config['admin_password'], challenge, captcha, proof):
                 login_limiter.record_success(ip)
-                cookie_value = base64.b64encode(os.urandom(64)).decode()
-                cookie_dict = ContextUtils.get_cookie_to_time()
-                cookie_dict[cookie_value] = time.time()
-                self.set_cookie(COOKIE_KEY, cookie_value)
+                session_key = derive_admin_session_key(admin_config['admin_password'], challenge)
+                session = admin_session_store.create(session_key)
+                self.set_cookie(COOKIE_KEY, session.cookie_token, httponly=True)
                 self.write({
                     'code': 200,
                     'data': '',
@@ -110,7 +194,7 @@ class AdminHtmlHandler(RequestHandler):
             LoggerFactory.get_logger().error(traceback.format_exc())
 
 
-class ShowVariableHandler(RequestHandler):
+class ShowVariableHandler(SecureAdminApiHandler):
     def get(self):
         if not is_login(self):
             self.set_status(NOT_LOGIN)
@@ -128,12 +212,10 @@ class ShowVariableHandler(RequestHandler):
         })
 
 
-class AdminHttpApiHandler(RequestHandler):
+class AdminHttpApiHandler(SecureAdminApiHandler):
     async def get(self):
         try:
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',
@@ -191,9 +273,7 @@ class AdminHttpApiHandler(RequestHandler):
         """删除"""
         try:
             # request_data = json.loads(self.request.body)
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',
@@ -232,16 +312,14 @@ class AdminHttpApiHandler(RequestHandler):
     async def post(self):
         """新增  或 编辑"""
         try:
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',
                     'msg': '登录信息已经过期, 请重新刷新页面'
                 })
                 return
-            request_data = json.loads(self.request.body)
+            request_data = self.get_json_body()
             LoggerFactory.get_logger().info(f'add config {request_data}')
             client_name = request_data.get('client_name')
             name = request_data.get('name')
@@ -385,15 +463,13 @@ class AdminHttpApiHandler(RequestHandler):
             return s.connect_ex(('localhost', port)) == 0
 
 
-class AdminC2CRuleHandler(RequestHandler):
+class AdminC2CRuleHandler(SecureAdminApiHandler):
     """客户端到客户端转发规则管理 API"""
 
     async def get(self):
         """获取所有 C2C 规则及在线状态"""
         try:
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',
@@ -428,9 +504,7 @@ class AdminC2CRuleHandler(RequestHandler):
     async def post(self):
         """添加或编辑 C2C 规则"""
         try:
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',
@@ -438,7 +512,7 @@ class AdminC2CRuleHandler(RequestHandler):
                 })
                 return
 
-            request_data = json.loads(self.request.body)
+            request_data = self.get_json_body()
             LoggerFactory.get_logger().info(f'C2C rule operation: {request_data}')
 
             # Extract parameters
@@ -570,9 +644,7 @@ class AdminC2CRuleHandler(RequestHandler):
     def delete(self, *args, **kwargs):
         """删除 C2C 规则"""
         try:
-            cookie_dict = ContextUtils.get_cookie_to_time()
-            result = self.get_cookie(COOKIE_KEY)
-            if result not in cookie_dict or time.time() - cookie_dict[result] >= SystemConstant.COOKIE_EXPIRE_SECONDS:
+            if not is_login(self):
                 self.write({
                     'code': NOT_LOGIN,
                     'data': '',

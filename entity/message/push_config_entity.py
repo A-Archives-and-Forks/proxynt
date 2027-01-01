@@ -27,11 +27,12 @@ class ClientToClientRule(TypedDict, total=False):
 
 
 class PushConfigEntity(TypedDict, total=False):
-    key: str
     version: str
     config_list: List[ClientData]  # Forward configuration list
     client_name: str  # Client name
     client_to_client_rules: List[ClientToClientRule]  # C2C forward rules (optional)
+    flow_control: bool  # Whether client supports flow control (optional)
+    server_flow_control: bool  # Whether server supports flow control (optional)
     p2p_supported: bool  # Whether client supports P2P (optional)
     public_ip: str  # Client's public IP (filled by server, optional)
     public_port: int  # Client's public port (filled by server, optional)

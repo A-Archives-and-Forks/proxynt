@@ -6,6 +6,7 @@
   <title>Proxynt 管理</title>
   <link rel="stylesheet" href="{{ static_url('css/index.css') }}">
   <script src="{{ static_url('js/axios.min.js') }}"></script>
+  <script src="{{ static_url('js/admin_crypto.js') }}"></script>
   <script src="{{ static_url('js/vue.min.js') }}"></script>
   <script src="{{ static_url('js/index.js') }}"></script>
   <link rel="stylesheet" href="{{ static_url('css/admin_v2.css') }}">
@@ -17,7 +18,10 @@
       <el-button class="mobile-nav-btn" type="text" icon="el-icon-s-unfold" aria-label="打开客户端列表" @click="mobileNavOpen = true"></el-button>
       <strong>Proxynt</strong>
     </div>
-    <span class="muted header-version">服务端 {[ serverVersion || '—' ]}</span>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <span class="muted header-version">服务端 {[ serverVersion || '—' ]}</span>
+      <el-button type="text" size="mini" @click="logout">退出登录</el-button>
+    </div>
   </header>
   <div class="layout">
     <div class="nav-backdrop" :class="{ open: mobileNavOpen }" aria-hidden="true" @click="mobileNavOpen = false"></div>

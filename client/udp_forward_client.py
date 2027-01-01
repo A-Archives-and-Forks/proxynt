@@ -150,7 +150,7 @@ class UdpForwardClient:
                         'data': forward_data
                     }
                     self.ws.send(
-                        NatSerialization.dumps(forward_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                        NatSerialization.pack_plaintext(forward_message, self.compress_support, self.protocol_version)
                     )
                     LoggerFactory.get_logger().info('C2C UDP forward request sent: %s UID: %s' % (rule_name, uid.hex()))
 
@@ -176,7 +176,7 @@ class UdpForwardClient:
                     }
                 }
                 self.ws.send(
-                    NatSerialization.dumps(send_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                    NatSerialization.pack_plaintext(send_message, self.compress_support, self.protocol_version)
                 )
                 LoggerFactory.get_logger().debug('C2C UDP data forwarded: %s UID: %s, len: %d' % (rule_name, uid.hex(), len(data)))
 
@@ -245,7 +245,7 @@ class UdpForwardClient:
 
         try:
             self.ws.send(
-                NatSerialization.dumps(send_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                NatSerialization.pack_plaintext(send_message, self.compress_support, self.protocol_version)
             )
         except Exception as e:
             LoggerFactory.get_logger().error('Failed to send UDP to WebSocket: %s' % e)

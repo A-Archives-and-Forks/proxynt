@@ -63,6 +63,7 @@
   }
   function checked(response, reload) {
     if (response.status === 401 || (response.data && response.data.code === 401)) {
+      if (root.ProxyntAdminCrypto) root.ProxyntAdminCrypto.clearStoredSessionKey();
       reload(); throw new Error('登录已过期，请重新登录');
     }
     if (response.status !== 200 || !response.data || response.data.code !== 200) {
@@ -75,7 +76,7 @@
     async function request(method, path, data) {
       try { return checked(await http[method](base + path, data), reload); }
       catch (error) {
-        if (error.response && error.response.status === 401) reload();
+        if (error.response && (error.response.status === 401 || error.response.status === 403)) reload();
         throw error;
       }
     }
@@ -121,6 +122,10 @@
       mounted() { this.refresh(); this.intervalTask = setInterval(() => { if (!this.saving) this.refresh(); },6000); },
       beforeDestroy() { this.destroyed = true; clearInterval(this.intervalTask); },
       methods:{
+        logout() {
+          if (root.ProxyntAdminCrypto) return root.ProxyntAdminCrypto.logout(base);
+          reload();
+        },
         async refresh() {
           if (this.destroyed || this.saving) return;
           if (this.refreshing) return this.refreshPromise;

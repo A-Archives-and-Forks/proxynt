@@ -17,6 +17,7 @@ except ModuleNotFoundError:
 
 from tornado.websocket import WebSocketHandler, WebSocketClosedError
 
+from common.crypto.session_cipher import TunnelSession
 from common.nat_serialization import NatSerialization
 from common.logger_factory import LoggerFactory
 from constant.message_type_constnat import MessageTypeConstant
@@ -44,6 +45,7 @@ class MyWebSocketaHandler(WebSocketHandler):
     compress_support: bool = False  # Whether snappy compression is supported
     protocol_version: int = 1  # Serialization protocol version (1=binary, 2=msgpack)
     flow_control_support: bool = False  # 客户端是否支持按连接流控 (FLOW_PAUSE / FLOW_RESUME)
+    tunnel_session: Optional[TunnelSession] = None
 
     # P2P support
     p2p_supported: bool = False  # Whether client supports P2P
@@ -101,6 +103,8 @@ class MyWebSocketaHandler(WebSocketHandler):
             LoggerFactory.get_logger().warning(f'Failed to get client port: {e}')
             self.public_port = 0
         LoggerFactory.get_logger().info(f'New WebSocket connection opened from {self.public_ip}:{self.public_port}, compression: {self.compress_support}, protocol_version: {self.protocol_version}')
+        self.tunnel_session, challenge_frame = TunnelSession.create_server_session(ContextUtils.get_password())
+        super(MyWebSocketaHandler, self).write_message(challenge_frame, binary=True)
 
     async def write_message(self, message, binary=False):
         start_time = time.time()
@@ -116,9 +120,12 @@ class MyWebSocketaHandler(WebSocketHandler):
             raise
 
     def _write_nowait(self, message: bytes, binary=True) -> asyncio.Future:
-        """同步写入 tornado 写缓冲区(保证顺序), 返回 flush 完成的 future"""
-        future = super(MyWebSocketaHandler, self).write_message(message, binary)
-        length = len(message)
+        """同步写入 tornado 写缓冲区(保证顺序), 在 IOLoop 线程上按严格线序加密并分配 seq"""
+        if self.tunnel_session is None or not self.tunnel_session.handshake_done:
+            raise SignatureError("TunnelSession handshake is not complete")
+        encrypted = self.tunnel_session.encrypt_frame(message)
+        future = super(MyWebSocketaHandler, self).write_message(encrypted, binary)
+        length = len(encrypted)
         self._pending_write_bytes += length
 
         def on_done(f):
@@ -137,7 +144,7 @@ class MyWebSocketaHandler(WebSocketHandler):
         转发消息给本 handler 对应的客户端, 不等待 flush
         写缓冲积压超过高水位时返回 future, 调用方 await 它做背压; 否则返回 None
         """
-        message = NatSerialization.dumps(message_dict, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+        message = NatSerialization.pack_plaintext(message_dict, self.compress_support, self.protocol_version)
         return self.write_bytes(bytes(message))
 
     def write_bytes(self, message: bytes) -> Optional[asyncio.Future]:
@@ -180,8 +187,17 @@ class MyWebSocketaHandler(WebSocketHandler):
 
     async def on_message_async(self, message):
         tcp_forward_client = TcpForwardClient.get_instance()
+        if self.tunnel_session is None or not self.tunnel_session.handshake_done:
+            self.close(reason='HandshakeRequired')
+            raise SignatureError('HandshakeRequired')
         try:
-            message_dict: MessageEntity = NatSerialization.loads(message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+            message_dict: MessageEntity = NatSerialization.loads(
+                message,
+                ContextUtils.get_password(),
+                self.compress_support,
+                self.protocol_version,
+                session=self.tunnel_session,
+            )
         except json.decoder.JSONDecodeError:
             self.close(reason='Invalid password')
             raise InvalidPassword()
@@ -191,6 +207,9 @@ class MyWebSocketaHandler(WebSocketHandler):
         except ReplayError:
             self.close(reason='ReplayError')
             raise
+        if self.client_name is None and message_dict['type_'] != MessageTypeConstant.PUSH_CONFIG:
+            self.close(reason='Unauthenticated')
+            raise SignatureError('Unauthenticated message before PUSH_CONFIG')
         try:
             start_time = time.time()
             # 智能心跳：记录业务活动（非 PING 消息）
@@ -290,9 +309,11 @@ class MyWebSocketaHandler(WebSocketHandler):
 
             elif message_dict['type_'] == MessageTypeConstant.PUSH_CONFIG:
                 async with self.lock:
-                    LoggerFactory.get_logger().info(f'Received push config: {message_dict}')
                     push_config: PushConfigEntity = message_dict['data']
                     client_name = push_config['client_name']
+                    LoggerFactory.get_logger().info(
+                        f"Received push config from client={client_name}, version={push_config.get('version')}, rules={len(push_config.get('config_list', []))}"
+                    )
                     self.version = push_config.get('version')
                     self.flow_control_support = bool(push_config.get('flow_control', False))
 
@@ -312,10 +333,8 @@ class MyWebSocketaHandler(WebSocketHandler):
                                 self.close(None, 'DuplicatedNameWithServerConfig')
                                 raise DuplicatedName()
                         data.extend(client_name_to_config_in_server[client_name])
-                    key = push_config['key']
-                    if key != ContextUtils.get_password():
-                        self.close(reason='Invalid password')
-                        raise InvalidPassword()
+                    # 客户端身份已由建连 CHALLENGE + 会话密钥 MAC 完成认证，剥离任何多余 key 字段避免驻留或回传
+                    push_config.pop('key', None)
 
                     name_set = set()
                     for d in data:
@@ -381,7 +400,7 @@ class MyWebSocketaHandler(WebSocketHandler):
                     message_dict['data']['public_ip'] = self.public_ip
                     message_dict['data']['public_port'] = self.public_port
 
-                await self.write_message(NatSerialization.dumps(message_dict, key, self.compress_support, self.protocol_version), binary=True)
+                await self.write_message(NatSerialization.pack_plaintext(message_dict, self.compress_support, self.protocol_version), binary=True)
 
             elif message_dict['type_'] in (MessageTypeConstant.FLOW_PAUSE, MessageTypeConstant.FLOW_RESUME):
                 uid = message_dict['data']['uid']
@@ -556,7 +575,7 @@ class MyWebSocketaHandler(WebSocketHandler):
             }
         }
         await self.write_message(
-            NatSerialization.dumps(msg_to_self, ContextUtils.get_password(), self.compress_support, self.protocol_version),
+            NatSerialization.pack_plaintext(msg_to_self, self.compress_support, self.protocol_version),
             binary=True
         )
 
@@ -568,7 +587,7 @@ class MyWebSocketaHandler(WebSocketHandler):
             }
         }
         await target_handler.write_message(
-            NatSerialization.dumps(msg_to_target, ContextUtils.get_password(), target_handler.compress_support, target_handler.protocol_version),
+            NatSerialization.pack_plaintext(msg_to_target, target_handler.compress_support, target_handler.protocol_version),
             binary=True
         )
 
@@ -603,8 +622,7 @@ class MyWebSocketaHandler(WebSocketHandler):
                                 }
                                 try:
                                     await other_handler.write_message(
-                                        NatSerialization.dumps(close_message, ContextUtils.get_password(),
-                                                               other_handler.compress_support, other_handler.protocol_version),
+                                        NatSerialization.pack_plaintext(close_message, other_handler.compress_support, other_handler.protocol_version),
                                         binary=True
                                     )
                                 except Exception as e:
@@ -654,6 +672,6 @@ class MyWebSocketaHandler(WebSocketHandler):
             }
         }
         await self.write_message(
-            NatSerialization.dumps(fail_message, ContextUtils.get_password(), self.compress_support, self.protocol_version),
+            NatSerialization.pack_plaintext(fail_message, self.compress_support, self.protocol_version),
             binary=True
         )

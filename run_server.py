@@ -41,6 +41,7 @@ from server.admin_http_handler import AdminHtmlHandler, AdminHttpApiHandler, Sho
 from server.task.heart_beat_task import HeartBeatTask
 from server.tcp_forward_client import TcpForwardClient
 from server.websocket_handler import MyWebSocketaHandler
+from common.config_validator import should_start_p2p_signal, validate_server_passwords
 from server.n4_signal_service import N4SignalService
 tornado.ioloop.IOLoop.configure(tornado.ioloop.IOLoop.configured_class(), time_func=time.monotonic)
 
@@ -116,12 +117,6 @@ def main():
     if _UVLOOP_ENABLED:
         print('high-performance event loop enabled (uvloop/winloop)')
 
-    # Check if xxhash is available
-    from common.encrypt_utils import EncryptUtils
-    if not EncryptUtils.is_xxhash_available():
-        print('Warning: xxhash not installed, please run: pip install xxhash')
-        print('Cannot start service')
-        sys.exit(1)
     # Fix Python 3.10+ event loop issue
     # Need to explicitly create event loop when using uvloop
     loop = asyncio.new_event_loop()
@@ -130,15 +125,16 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
     server_config = load_config()
     ContextUtils.set_server_config(server_config)
-    ContextUtils.set_cookie_to_time({})
     ContextUtils.set_nonce_to_time({})
+    ContextUtils.set_log_file(server_config.get('log_file'))
+    password_warnings = validate_server_passwords(server_config)
+    for warning_msg in password_warnings:
+        LoggerFactory.get_logger().warning(warning_msg)
     ContextUtils.set_password(server_config['password'])
     ContextUtils.set_websocket_path(server_config['path'])
     ContextUtils.set_port(int(server_config['port']))
-    ContextUtils.set_log_file(server_config.get('log_file'))
     ContextUtils.set_client_name_to_config_in_server(server_config.get('client_config') or {})
     admin_enable = server_config.get('admin', {}).get('enable', False)  # Whether to enable admin backend
-    admin_password = server_config.get('admin', {}).get('admin_password', server_config['password'])  # Admin backend password
     ContextUtils.set_admin_config(server_config.get('admin'))
     websocket_path = ContextUtils.get_websocket_path()
     admin_html_path = websocket_path + ('' if websocket_path.endswith('/') else '/') + SystemConstant.ADMIN_PATH  # Admin page path
@@ -169,13 +165,15 @@ def main():
     app.listen(ContextUtils.get_port(), chunk_size=65536 * 2)
     LoggerFactory.get_logger().info(f'start server at port {ContextUtils.get_port()}, websocket_path: {websocket_path}, admin_path: {admin_html_path}')
 
-    # Start N4 Signal Service (for P2P hole punching coordination)
-    n4_signal_port = server_config.get('p2p_signal_port', 19999)
-    n4_signal_service = N4SignalService.get_instance(n4_signal_port)
-    # Set tornado loop reference for thread-safe callbacks
-    n4_signal_service.set_tornado_loop(tornado.ioloop.IOLoop.current())
-    n4_signal_service.start()
-    ContextUtils.set_n4_signal_service(n4_signal_service)
+    # Start N4 Signal Service only when explicitly enabled (disabled by default to minimize exposed UDP surface)
+    if should_start_p2p_signal(server_config):
+        n4_signal_port = server_config.get('p2p_signal_port', 19999)
+        n4_signal_service = N4SignalService.get_instance(n4_signal_port)
+        n4_signal_service.set_tornado_loop(tornado.ioloop.IOLoop.current())
+        n4_signal_service.start()
+        ContextUtils.set_n4_signal_service(n4_signal_service)
+    else:
+        LoggerFactory.get_logger().info('N4 Signal Service is disabled by default (set p2p_enable: true to enable)')
 
     # create interval task
     heart_beat_task = HeartBeatTask(asyncio.get_event_loop(), SystemConstant.HEART_BEAT_INTERVAL)

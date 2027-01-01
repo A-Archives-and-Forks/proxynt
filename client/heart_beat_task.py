@@ -58,7 +58,7 @@ class HeatBeatTask:
             'data': None
         }
         self.ws_sender.send(
-            NatSerialization.dumps(ping_message, ContextUtils.get_password(), False, self.protocol_version)
+            NatSerialization.pack_plaintext(ping_message, False, self.protocol_version)
         )
 
     def check_recv_heart_beat_time(self):

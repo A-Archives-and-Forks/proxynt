@@ -274,7 +274,7 @@ class TcpForwardClient:
             handler = socket_connection.socket_server.websocket_handler
             is_compress = handler.compress_support
             protocol_version = handler.protocol_version
-            message = bytes(NatSerialization.dumps(send_message, ContextUtils.get_password(), is_compress, protocol_version))
+            message = bytes(NatSerialization.pack_plaintext(send_message, is_compress, protocol_version))
             self.tornado_loop.add_callback(self._write_public_data, socket_connection, handler, message)
         except Exception:
             LoggerFactory.get_logger().error(traceback.format_exc())
@@ -326,7 +326,7 @@ class TcpForwardClient:
         }
         handler = client_socket_connection.socket_server.websocket_handler
         self.tornado_loop.add_callback(
-            partial(handler.write_message, NatSerialization.dumps(send_message, ContextUtils.get_password(), handler.compress_support, handler.protocol_version)), True
+            partial(handler.write_message, NatSerialization.pack_plaintext(send_message, handler.compress_support, handler.protocol_version)), True
         )
 
     def enqueue_send(self, uid: bytes, message: bytes) -> Optional[asyncio.Future]:

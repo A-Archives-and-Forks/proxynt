@@ -57,8 +57,11 @@ from context.context_utils import ContextUtils
 from entity.client_config_entity import ClientConfigEntity
 from entity.message.message_entity import MessageEntity
 from entity.message.push_config_entity import PushConfigEntity, ClientData
+from common.crypto.session_cipher import TunnelSession, is_challenge_frame
 from entity.message.tcp_over_websocket_message import TcpOverWebsocketMessage
 from exceptions.duplicated_name import DuplicatedName
+from exceptions.replay_error import ReplayError
+from exceptions.signature_error import SignatureError
 
 tornado.ioloop.IOLoop.configure(tornado.ioloop.IOLoop.configured_class(), time_func=time.monotonic)
 
@@ -84,6 +87,7 @@ class WsSender:
     def __init__(self):
         self._ws = None
         self._ioloop = None
+        self._session = None
         self.connected = False
         self.sock = self
         self._write_sem = threading.Semaphore(self.MAX_PENDING_WRITES)
@@ -93,7 +97,12 @@ class WsSender:
         self._ws = ws
         self._ioloop = ioloop_instance or ioloop.IOLoop.current()
         self.connected = ws is not None
+        if ws is None:
+            self._session = None
         self._write_sem = threading.Semaphore(self.MAX_PENDING_WRITES)
+
+    def set_session(self, session: TunnelSession):
+        self._session = session
 
     def send(self, data, opcode=None):
         ws = self._ws
@@ -102,7 +111,7 @@ class WsSender:
             return
 
         if threading.current_thread().ident == self._ioloop_thread_id:
-            io.add_callback(ws.write_message, data, binary=True)
+            io.add_callback(self._do_write, data, None)
             return
 
         write_sem = self._write_sem
@@ -118,12 +127,14 @@ class WsSender:
 
     def _do_write(self, data, write_sem):
         ws = self._ws
-        if ws is None:
+        session = self._session
+        if ws is None or session is None or not session.handshake_done:
             if write_sem:
                 write_sem.release()
             return
         try:
-            future = ws.write_message(data, binary=True)
+            encrypted = session.encrypt_frame(data)
+            future = ws.write_message(encrypted, binary=True)
             if write_sem:
                 ioloop.IOLoop.current().add_future(future, lambda f: write_sem.release())
         except Exception:
@@ -231,14 +242,60 @@ class WebsocketClient:
         self.config_data: ClientConfigEntity = config_data
         self.compress_support: bool = config_data['server']['compress']
         self.protocol_version: int = PROTOCOL_VERSION
+        self.tunnel_session: TunnelSession = None
 
         # P2P disabled
         self.public_ip: str = None
         self.public_port: int = None
 
+    def _send_push_config(self):
+        LoggerFactory.get_logger().info('Handshake complete, sending config...')
+        push_client_data: List[ClientData] = self.config_data['client']
+        client_name = self.config_data.get('client_name', socket.gethostname())
+
+        for item in push_client_data:
+            if 'protocol' not in item:
+                item['protocol'] = 'tcp'
+
+        push_configs: PushConfigEntity = {
+            'config_list': push_client_data,
+            "client_name": client_name,
+            'version': SystemConstant.VERSION,
+            'p2p_supported': False,
+            'flow_control': True
+        }
+        message: MessageEntity = {
+            'type_': MessageTypeConstant.PUSH_CONFIG,
+            'data': push_configs
+        }
+        self.heart_beat_task.set_recv_heart_beat_time(time.time())
+        self.ws_sender.send(
+            NatSerialization.pack_plaintext(message, self.compress_support, self.protocol_version)
+        )
+        self.forward_client.set_running(True)
+        self.udp_forward_client.set_running(True)
+        self.heart_beat_task.is_running = True
+
     def on_message(self, ws, message: bytes):
         try:
-            message_data: MessageEntity = NatSerialization.loads(message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+            if self.tunnel_session is None:
+                if not is_challenge_frame(message):
+                    LoggerFactory.get_logger().warning('Expected server CHALLENGE frame, closing connection')
+                    self.ws_sender.close()
+                    return
+                session = TunnelSession.create_client_session(ContextUtils.get_password(), message)
+                self.tunnel_session = session
+                self.ws_sender.set_session(session)
+                self._send_push_config()
+                return
+
+            message_data: MessageEntity = NatSerialization.loads(
+                message,
+                ContextUtils.get_password(),
+                self.compress_support,
+                self.protocol_version,
+                session=self.tunnel_session,
+            )
             self.heart_beat_task.set_recv_heart_beat_time(time.time())
 
             msg_type = message_data['type_']
@@ -325,53 +382,29 @@ class WebsocketClient:
             elif msg_type == MessageTypeConstant.P2P_PEER_INFO:
                 LoggerFactory.get_logger().info('P2P punch disabled, ignoring peer info')
 
+        except (SignatureError, ReplayError) as sec_err:
+            LoggerFactory.get_logger().warning(f'Security check failed ({type(sec_err).__name__}), closing connection')
+            self.ws_sender.close()
         except Exception:
             LoggerFactory.get_logger().error(traceback.format_exc())
 
     def on_open(self):
         with OPEN_CLOSE_LOCK:
             try:
-                LoggerFactory.get_logger().info('WS Open: Resetting clients...')
+                LoggerFactory.get_logger().info('WS Open: Resetting clients and waiting for server challenge...')
+                self.tunnel_session = None
+                self.ws_sender.set_session(None)
                 self.heart_beat_task.is_running = False
                 self.forward_client.close()
                 self.udp_forward_client.close()
-
-
-                LoggerFactory.get_logger().info('Sending config...')
-                push_client_data: List[ClientData] = self.config_data['client']
-                client_name = self.config_data.get('client_name', socket.gethostname())
-
-                for item in push_client_data:
-                    if 'protocol' not in item:
-                        item['protocol'] = 'tcp'
-
-                push_configs: PushConfigEntity = {
-                    'key': ContextUtils.get_password(),
-                    'config_list': push_client_data,
-                    "client_name": client_name,
-                    'version': SystemConstant.VERSION,
-                    'p2p_supported': False,
-                    'flow_control': True
-                }
-                message: MessageEntity = {
-                    'type_': MessageTypeConstant.PUSH_CONFIG,
-                    'data': push_configs
-                }
-                self.heart_beat_task.set_recv_heart_beat_time(time.time())
-
-                self.ws_sender.send(
-                    NatSerialization.dumps(message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
-                )
-                self.forward_client.set_running(True)
-                self.udp_forward_client.set_running(True)
-                self.heart_beat_task.is_running = True
-
             except Exception:
                 LoggerFactory.get_logger().error(traceback.format_exc())
 
     def on_close(self, ws=None, a=None, b=None):
         with OPEN_CLOSE_LOCK:
             LoggerFactory.get_logger().info('WS Closed: %s, %s' % (a, b))
+            self.tunnel_session = None
+            self.ws_sender.set_session(None)
             self.heart_beat_task.is_running = False
             self.forward_client.close()
 
@@ -426,11 +459,6 @@ def main():
     print('github: ', SystemConstant.GITHUB)
     if _UVLOOP_ENABLED:
         print('high-performance event loop enabled (uvloop/winloop)')
-
-    from common.encrypt_utils import EncryptUtils
-    if not EncryptUtils.is_xxhash_available():
-        print('Warning: xxhash not installed, please run: pip install xxhash')
-        sys.exit(1)
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)

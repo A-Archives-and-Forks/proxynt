@@ -157,7 +157,7 @@ class TcpForwardClient:
                     'data': forward_data
                 }
                 self.ws.send(
-                    NatSerialization.dumps(forward_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                    NatSerialization.pack_plaintext(forward_message, self.compress_support, self.protocol_version)
                 )
                 LoggerFactory.get_logger().info('C2C forward request sent: %s UID: %s' % (rule_name, uid.hex()))
 
@@ -212,7 +212,7 @@ class TcpForwardClient:
         }
 
         self.ws.send(
-            NatSerialization.dumps(send_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+            NatSerialization.pack_plaintext(send_message, self.compress_support, self.protocol_version)
         )
 
         if not recv:
@@ -259,7 +259,7 @@ class TcpForwardClient:
                         }
                     }
                     self.ws.send(
-                        NatSerialization.dumps(confirm_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                        NatSerialization.pack_plaintext(confirm_message, self.compress_support, self.protocol_version)
                     )
                     if LoggerFactory.get_logger().isEnabledFor(logging.DEBUG):
                         LoggerFactory.get_logger().debug('Connection confirmation message sent uid: %s' % uid)
@@ -278,7 +278,7 @@ class TcpForwardClient:
                     }
                     try:
                         self.ws.send(
-                            NatSerialization.dumps(fail_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+                            NatSerialization.pack_plaintext(fail_message, self.compress_support, self.protocol_version)
                         )
                     except Exception as send_err:
                         LoggerFactory.get_logger().error('Failed to send connection failure message: %s' % send_err)
@@ -379,7 +379,7 @@ class TcpForwardClient:
         }
         start_time = time.time()
         self.ws.send(
-            NatSerialization.dumps(send_message, ContextUtils.get_password(), self.compress_support, self.protocol_version)
+            NatSerialization.pack_plaintext(send_message, self.compress_support, self.protocol_version)
         )
         LoggerFactory.get_logger().debug('Send to websocket cost time %s' % (time.time() - start_time))
 
